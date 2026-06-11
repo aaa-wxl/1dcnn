@@ -1,0 +1,274 @@
+"""
+训练器模块。
+
+提供训练循环、验证循环、早停机制、checkpoint 保存和学习率调度。
+"""
+
+import os
+import copy
+import torch
+import torch.nn as nn
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+from config import (
+    MAX_EPOCHS,
+    EARLY_STOP_PATIENCE,
+    LR_SCHEDULER_PATIENCE,
+    LR_SCHEDULER_FACTOR,
+    CHECKPOINT_DIR,
+    NUM_CLASSES,
+)
+
+
+class Trainer:
+    """多模态疲劳识别模型训练器。
+
+    参数
+    ----------
+    model : nn.Module
+        MultimodalFatigueNet 实例。
+    device : torch.device
+        训练设备（cpu 或 cuda）。
+    learning_rate : float
+        初始学习率。
+    weight_decay : float
+        Adam 权重衰减。
+    max_epochs : int
+        最大训练轮次。
+    early_stop_patience : int
+        早停耐心值（epoch 数）。
+    checkpoint_dir : str
+        checkpoint 保存目录。
+    """
+
+    def __init__(
+        self,
+        model,
+        device=None,
+        learning_rate=1e-3,
+        weight_decay=1e-5,
+        max_epochs=MAX_EPOCHS,
+        early_stop_patience=EARLY_STOP_PATIENCE,
+        checkpoint_dir=CHECKPOINT_DIR,
+    ):
+        self.model = model
+        self.device = device or torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        self.model.to(self.device)
+
+        self.criterion = nn.CrossEntropyLoss()
+        self.optimizer = torch.optim.Adam(
+            self.model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay,
+        )
+        self.scheduler = ReduceLROnPlateau(
+            self.optimizer,
+            mode="min",
+            factor=LR_SCHEDULER_FACTOR,
+            patience=LR_SCHEDULER_PATIENCE,
+        )
+
+        self.max_epochs = max_epochs
+        self.early_stop_patience = early_stop_patience
+        self.checkpoint_dir = checkpoint_dir
+
+        # 训练状态
+        self.best_val_loss = float("inf")
+        self.best_model_state = None
+        self.epochs_without_improvement = 0
+        self.current_epoch = 0
+        self.train_losses = []
+        self.val_losses = []
+        self.val_accuracies = []
+
+    def train_epoch(self, train_loader):
+        """执行一个训练轮次。
+
+        参数
+        ----------
+        train_loader : DataLoader
+            训练数据加载器，每个 batch 返回 (*modalities, labels)。
+
+        返回
+        -------
+        avg_loss : float
+            该 epoch 的平均训练 loss。
+        """
+        self.model.train()
+        total_loss = 0.0
+        n_batches = 0
+
+        for batch in train_loader:
+            inputs, labels = self._to_device(batch)
+
+            # 前向传播
+            logits = self.model(*inputs)
+            loss = self.criterion(logits, labels)
+
+            # 反向传播
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
+
+            total_loss += loss.item()
+            n_batches += 1
+
+        avg_loss = total_loss / max(n_batches, 1)
+        self.train_losses.append(avg_loss)
+        return avg_loss
+
+    @torch.no_grad()
+    def validate(self, val_loader):
+        """在验证集上评估模型。
+
+        参数
+        ----------
+        val_loader : DataLoader
+            验证数据加载器。
+
+        返回
+        -------
+        avg_loss : float
+            验证集平均 loss。
+        accuracy : float
+            验证集准确率。
+        """
+        self.model.eval()
+        total_loss = 0.0
+        total_correct = 0
+        total_samples = 0
+        n_batches = 0
+
+        for batch in val_loader:
+            inputs, labels = self._to_device(batch)
+            logits = self.model(*inputs)
+            loss = self.criterion(logits, labels)
+
+            total_loss += loss.item()
+            n_batches += 1
+
+            # 准确率
+            preds = logits.argmax(dim=1)
+            total_correct += (preds == labels).sum().item()
+            total_samples += labels.size(0)
+
+        avg_loss = total_loss / max(n_batches, 1)
+        accuracy = total_correct / max(total_samples, 1)
+        self.val_losses.append(avg_loss)
+        self.val_accuracies.append(accuracy)
+        return avg_loss, accuracy
+
+    def fit(self, train_loader, val_loader):
+        """完整训练流程。
+
+        执行 max_epochs 轮训练，每轮后验证。
+        如果 val_loss 未改善超过 early_stop_patience 轮，则提前停止。
+
+        参数
+        ----------
+        train_loader : DataLoader
+            训练数据加载器。
+        val_loader : DataLoader
+            验证数据加载器。
+
+        返回
+        -------
+        history : dict
+            包含 train_losses, val_losses, val_accuracies 的字典。
+        """
+        os.makedirs(self.checkpoint_dir, exist_ok=True)
+
+        for epoch in range(self.max_epochs):
+            self.current_epoch = epoch
+
+            # 训练
+            train_loss = self.train_epoch(train_loader)
+
+            # 验证
+            val_loss, val_acc = self.validate(val_loader)
+
+            # 学习率调度
+            self.scheduler.step(val_loss)
+
+            print(
+                f"Epoch {epoch + 1:3d}/{self.max_epochs} | "
+                f"Train Loss: {train_loss:.4f} | "
+                f"Val Loss: {val_loss:.4f} | "
+                f"Val Acc: {val_acc:.4f} | "
+                f"LR: {self.optimizer.param_groups[0]['lr']:.2e}"
+            )
+
+            # ---- 早停与 checkpoint ----
+            if val_loss < self.best_val_loss:
+                self.best_val_loss = val_loss
+                self.epochs_without_improvement = 0
+                self.best_model_state = copy.deepcopy(self.model.state_dict())
+                self._save_checkpoint(epoch)
+            else:
+                self.epochs_without_improvement += 1
+
+            if self.epochs_without_improvement >= self.early_stop_patience:
+                print(
+                    f"早停触发：{self.early_stop_patience} 个 epoch 无改善。"
+                )
+                break
+
+        # 恢复最佳权重
+        if self.best_model_state is not None:
+            self.model.load_state_dict(self.best_model_state)
+
+        return {
+            "train_losses": self.train_losses,
+            "val_losses": self.val_losses,
+            "val_accuracies": self.val_accuracies,
+            "best_val_loss": self.best_val_loss,
+            "stopped_early": self.epochs_without_improvement >= self.early_stop_patience,
+        }
+
+    def _save_checkpoint(self, epoch):
+        """保存模型 checkpoint。
+
+        包含 model_state_dict、optimizer_state_dict、epoch、best_val_loss。
+        """
+        path = os.path.join(self.checkpoint_dir, "best_model.pt")
+        checkpoint = {
+            "epoch": epoch + 1,
+            "model_state_dict": self.best_model_state,
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "best_val_loss": self.best_val_loss,
+        }
+        torch.save(checkpoint, path)
+
+    def load_checkpoint(self, path):
+        """从 checkpoint 恢复训练状态。
+
+        参数
+        ----------
+        path : str
+            checkpoint 文件路径。
+
+        异常
+        ------
+        FileNotFoundError
+            如果文件不存在。
+        """
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Checkpoint 文件不存在: {path}")
+
+        checkpoint = torch.load(path, map_location=self.device)
+        self.model.load_state_dict(checkpoint["model_state_dict"])
+        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        self.best_val_loss = checkpoint.get("best_val_loss", float("inf"))
+        self.current_epoch = checkpoint.get("epoch", 0)
+        return checkpoint
+
+    def _to_device(self, batch):
+        """将 batch 数据转移到指定设备。
+
+        支持旧三模态 batch: (eeg, ecg, resp, labels)，也支持
+        MPD-DF 四模态 batch: (eeg, ecg, eog, res, labels)。
+        """
+        *inputs, labels = batch
+        return tuple(x.to(self.device) for x in inputs), labels.to(self.device)

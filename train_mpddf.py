@@ -1,0 +1,204 @@
+"""
+MPD-DF 真实数据训练入口。
+
+示例：
+    python train_mpddf.py --data-dir "D:\\1dcnn\\data\\MPD-DF\\preprocessed" --dry-run
+    python train_mpddf.py --data-dir "D:\\1dcnn\\data\\MPD-DF\\preprocessed" --epochs 2
+"""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from config import BATCH_SIZE, CHECKPOINT_DIR, MAX_EPOCHS, NUM_CLASSES
+from inference import predict_batch_modalities
+from model import MPDDFFatigueNet
+from mpddf_dataset import (
+    MPDDFDataset,
+    MPDDFSubjectData,
+    label_distribution,
+    load_mpddf_directory,
+    split_subjects,
+)
+from trainer import Trainer
+from utils import evaluate_predictions
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser(description="Train MPD-DF fatigue model")
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default="D:\\1dcnn\\data\\MPD-DF\\preprocessed",
+        help="MPD-DF preprocessed dataset root directory",
+    )
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--epochs", type=int, default=MAX_EPOCHS)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--checkpoint-dir", type=str, default=CHECKPOINT_DIR)
+    parser.add_argument(
+        "--max-subjects",
+        type=int,
+        default=None,
+        help="Limit subjects for quick smoke tests",
+    )
+    parser.add_argument(
+        "--max-windows-per-subject",
+        type=int,
+        default=None,
+        help="Limit windows per subject for quick smoke training",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Load data, split subjects and print shapes without training",
+    )
+    return parser.parse_args()
+
+
+def _subject_ids(subjects):
+    return [subject.subject_id for subject in subjects]
+
+
+def _limit_windows(subjects, max_windows):
+    if max_windows is None:
+        return subjects
+    limited = []
+    for subject in subjects:
+        n = min(max_windows, len(subject))
+        limited.append(
+            MPDDFSubjectData(
+                subject_id=subject.subject_id,
+                eeg=subject.eeg[:n],
+                ecg=subject.ecg[:n],
+                eog=subject.eog[:n],
+                res=subject.res[:n],
+                labels=subject.labels[:n],
+                discarded_windows=subject.discarded_windows,
+            )
+        )
+    return limited
+
+
+def _print_split_summary(name, subjects):
+    distribution = label_distribution(subjects)
+    n_windows = sum(len(subject) for subject in subjects)
+    discarded = sum(subject.discarded_windows for subject in subjects)
+    print(
+        f"{name}: subjects={len(subjects)}, windows={n_windows}, "
+        f"awake={distribution[0]}, fatigue={distribution[1]}, discarded={discarded}"
+    )
+    print(f"  subject_ids={_subject_ids(subjects)}")
+
+
+def _make_loaders(train_subjects, val_subjects, test_subjects, batch_size):
+    train_loader = torch.utils.data.DataLoader(
+        MPDDFDataset(train_subjects), batch_size=batch_size, shuffle=True
+    )
+    val_loader = torch.utils.data.DataLoader(
+        MPDDFDataset(val_subjects), batch_size=batch_size, shuffle=False
+    )
+    test_loader = torch.utils.data.DataLoader(
+        MPDDFDataset(test_subjects), batch_size=batch_size, shuffle=False
+    )
+    return train_loader, val_loader, test_loader
+
+
+def _print_first_batch(loader):
+    batch = next(iter(loader))
+    eeg, ecg, eog, res, labels = batch
+    print("First batch shapes:")
+    print(f"  EEG: {tuple(eeg.shape)}")
+    print(f"  ECG: {tuple(ecg.shape)}")
+    print(f"  EOG: {tuple(eog.shape)}")
+    print(f"  RES: {tuple(res.shape)}")
+    print(f"  labels: {tuple(labels.shape)}")
+
+
+def _evaluate_model(model, test_loader):
+    y_true = []
+    y_pred = []
+    y_probs = []
+
+    for batch in test_loader:
+        eeg, ecg, eog, res, labels = batch
+        results = predict_batch_modalities(model, eeg, ecg, eog, res)
+        y_true.extend(labels.numpy().tolist())
+        y_pred.extend(result["predicted_class"] for result in results)
+        y_probs.extend(result["fatigue_prob"] for result in results)
+
+    return evaluate_predictions(
+        np.asarray(y_true),
+        np.asarray(y_pred),
+        np.asarray(y_probs),
+    )
+
+
+def main():
+    args = _parse_args()
+    data_dir = Path(args.data_dir)
+    if not data_dir.exists():
+        raise FileNotFoundError(f"data-dir does not exist: {data_dir}")
+
+    print("MPD-DF training pipeline")
+    print(f"data_dir={data_dir}")
+    print(f"batch_size={args.batch_size}, epochs={args.epochs}, seed={args.seed}")
+
+    subjects = load_mpddf_directory(data_dir, max_subjects=args.max_subjects)
+    subjects = _limit_windows(subjects, args.max_windows_per_subject)
+    print(f"Loaded subjects: {len(subjects)}")
+
+    train_subjects, val_subjects, test_subjects = split_subjects(
+        subjects, seed=args.seed
+    )
+    train_loader, val_loader, test_loader = _make_loaders(
+        train_subjects, val_subjects, test_subjects, args.batch_size
+    )
+
+    _print_split_summary("train", train_subjects)
+    _print_split_summary("val", val_subjects)
+    _print_split_summary("test", test_subjects)
+    _print_first_batch(train_loader)
+
+    if args.dry_run:
+        print("Dry run complete. No training executed.")
+        return
+
+    if not val_subjects or not test_subjects:
+        raise ValueError(
+            "训练需要非空 val/test split。请不要在正式训练时使用过小的 "
+            "--max-subjects；建议至少使用 3 个被试，正式实验使用全部被试。"
+        )
+
+    first_subject = train_subjects[0]
+    model = MPDDFFatigueNet(
+        eeg_channels=first_subject.eeg.shape[1],
+        ecg_channels=first_subject.ecg.shape[1],
+        eog_channels=first_subject.eog.shape[1],
+        res_channels=first_subject.res.shape[1],
+        num_classes=NUM_CLASSES,
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    trainer = Trainer(
+        model,
+        device=device,
+        max_epochs=args.epochs,
+        checkpoint_dir=args.checkpoint_dir,
+    )
+    history = trainer.fit(train_loader, val_loader)
+    metrics = _evaluate_model(trainer.model, test_loader)
+
+    print("Training complete")
+    print(f"best_val_loss={history['best_val_loss']:.4f}")
+    print(f"test_accuracy={metrics['accuracy']:.4f}")
+    print(f"test_f1={metrics['f1_score']:.4f}")
+    print(f"test_confusion_matrix={metrics['confusion_matrix']}")
+    if "roc_auc" in metrics and not np.isnan(metrics["roc_auc"]):
+        print(f"test_roc_auc={metrics['roc_auc']:.4f}")
+
+
+if __name__ == "__main__":
+    main()
