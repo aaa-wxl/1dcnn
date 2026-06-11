@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from config import BATCH_SIZE, CHECKPOINT_DIR, MAX_EPOCHS, NUM_CLASSES
-from inference import predict_batch_modalities
+from inference import predict_modalities
 from model import MPDDFFatigueNet
 from mpddf_dataset import (
     MPDDFDataset,
@@ -124,10 +124,10 @@ def _evaluate_model(model, test_loader):
 
     for batch in test_loader:
         eeg, ecg, eog, res, labels = batch
-        results = predict_batch_modalities(model, eeg, ecg, eog, res)
+        probs = predict_modalities(model, eeg, ecg, eog, res).cpu().numpy()
         y_true.extend(labels.numpy().tolist())
-        y_pred.extend(result["predicted_class"] for result in results)
-        y_probs.extend(result["fatigue_prob"] for result in results)
+        y_pred.extend(np.argmax(probs, axis=1).tolist())
+        y_probs.extend(probs[:, 1].tolist())
 
     return evaluate_predictions(
         np.asarray(y_true),
@@ -161,6 +161,12 @@ def main():
     _print_split_summary("val", val_subjects)
     _print_split_summary("test", test_subjects)
     _print_first_batch(train_loader)
+
+    if not val_subjects or not test_subjects:
+        print(
+            "WARNING: val/test split is empty. Dry-run can inspect shapes, "
+            "but formal training needs at least 3 subjects."
+        )
 
     if args.dry_run:
         print("Dry run complete. No training executed.")

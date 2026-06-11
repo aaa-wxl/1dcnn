@@ -37,6 +37,21 @@ def test_make_window_labels_discards_artifacts():
     assert labels.tolist() == [0, 1]
 
 
+def test_make_window_labels_discards_unknown_labels():
+    """包含未知标签的窗口应被剔除，避免静默误标。"""
+    annotation = np.array([0] * 10 + [7] * 10 + [2] * 10)
+    labels, mask = make_window_labels(annotation, window_sec=10, step_sec=10)
+    assert mask.tolist() == [True, False, True]
+    assert labels.tolist() == [0, 1]
+
+
+def test_canonicalize_handles_equal_seconds_and_fs():
+    """seconds 与 fs 相等时不应混淆时间轴和采样轴。"""
+    data = np.random.randn(500, 32, 500)
+    out = canonicalize_signal_array(data, fs=500, annotation_len=500)
+    assert out.shape == (32, 250000)
+
+
 def test_ten_second_window_five_second_step_count():
     """10 秒窗口、5 秒步长窗口数应正确。"""
     data = np.random.randn(2, 20 * 100)

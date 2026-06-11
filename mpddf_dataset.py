@@ -11,12 +11,14 @@ MPD-DF 预处理数据集加载器。
 """
 
 from dataclasses import dataclass
+from math import gcd
 from pathlib import Path
 import re
 
 import numpy as np
 import torch
 from scipy.io import loadmat
+from scipy.signal import resample_poly
 
 from config import (
     BATCH_SIZE,
@@ -137,18 +139,57 @@ def _load_modality(subject_dir, modality):
     return data, annotation, path
 
 
+def _normalize_windows(windows):
+    """对每个窗口做通道级 z-score，避免使用窗口外/未来时间统计量。"""
+    normalized = np.empty_like(windows, dtype=np.float32)
+    for i in range(windows.shape[0]):
+        normalized[i] = zscore_normalize(windows[i]).astype(np.float32, copy=False)
+    return normalized
+
+
+def _infer_sample_rate(signal, annotation_len, fallback_fs):
+    """从 MPD-DF 三维数组推断每秒采样点数，失败时使用配置值。"""
+    array = np.asarray(signal)
+    if array.ndim == 3:
+        second_axes = [
+            i for i, size in enumerate(array.shape) if size == annotation_len
+        ]
+        if second_axes:
+            second_axis = second_axes[0]
+            other_sizes = [
+                size for i, size in enumerate(array.shape) if i != second_axis
+            ]
+            sample_candidates = [size for size in other_sizes if size > 16]
+            if sample_candidates:
+                return int(max(sample_candidates))
+    return int(fallback_fs)
+
+
+def _resample_if_needed(signal, source_fs, target_fs):
+    """必要时把连续信号重采样到配置采样率，保证同模态可批处理。"""
+    if source_fs == target_fs:
+        return signal.copy()
+    factor = gcd(source_fs, target_fs)
+    up = target_fs // factor
+    down = source_fs // factor
+    return resample_poly(signal, up=up, down=down, axis=-1).astype(
+        np.float32, copy=False
+    )
+
+
 def _prepare_windows(signal, fs, annotation_len, window_sec, step_sec):
-    canonical = canonicalize_signal_array(signal, fs=fs, annotation_len=annotation_len)
-    available_seconds = canonical.shape[-1] // fs
-    usable = canonical[:, : available_seconds * fs]
-    normalized = zscore_normalize(usable)
+    inferred_fs = _infer_sample_rate(signal, annotation_len, fs)
+    canonical = canonicalize_signal_array(signal, fs=inferred_fs, annotation_len=annotation_len)
+    available_seconds = canonical.shape[-1] // inferred_fs
+    usable = canonical[:, : available_seconds * inferred_fs]
+    resampled = _resample_if_needed(usable, source_fs=inferred_fs, target_fs=fs)
     windows = segment_windows(
-        normalized,
+        resampled,
         window_sec=window_sec,
         step_sec=step_sec,
         fs=fs,
     )
-    return windows.astype(np.float32, copy=False), available_seconds
+    return _normalize_windows(windows), available_seconds
 
 
 def _align_window_counts(windows_by_modality, valid_mask, labels):
@@ -172,22 +213,33 @@ def load_mpddf_subject(
     """读取单个 MPD-DF 被试目录并返回切窗后的数据。"""
     subject_dir = Path(subject_dir)
     raw_by_modality = {}
-    annotation = None
+    annotations = {}
     paths = []
 
     for modality in MODALITIES:
         data, modality_annotation, path = _load_modality(subject_dir, modality)
         raw_by_modality[modality] = data
+        annotations[modality] = np.asarray(modality_annotation).squeeze().astype(int)
         paths.append(path)
-        if annotation is None:
-            annotation = np.asarray(modality_annotation).squeeze().astype(int)
 
-    if annotation is None:
-        raise ValueError(f"{subject_dir} 未找到 annotation。")
+    for modality, modality_annotation in annotations.items():
+        if modality_annotation.ndim != 1:
+            raise ValueError(
+                f"{modality} annotation 应为一维数组，"
+                f"实际 shape={modality_annotation.shape}"
+            )
 
-    annotation = np.asarray(annotation).squeeze().astype(int)
-    if annotation.ndim != 1:
-        raise ValueError(f"annotation 应为一维数组，实际 shape={annotation.shape}")
+    annotation = annotations["eeg"]
+    for modality, modality_annotation in annotations.items():
+        if len(modality_annotation) != len(annotation):
+            raise ValueError(
+                f"{subject_dir} 的 {modality} annotation 长度不一致："
+                f"{len(modality_annotation)} != {len(annotation)}"
+            )
+        if not np.array_equal(modality_annotation, annotation):
+            raise ValueError(
+                f"{subject_dir} 的 {modality} annotation 与 EEG annotation 不一致。"
+            )
 
     windows_by_modality = {}
     available_seconds = [len(annotation)]

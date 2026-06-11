@@ -177,27 +177,37 @@ def canonicalize_signal_array(data, fs, annotation_len=None):
             f"不支持的信号维度: {array.shape}，期望 1D/2D/3D 数组。"
         )
 
-    seconds_axis = None
-    if annotation_len is not None:
-        matches = [i for i, size in enumerate(array.shape) if size == annotation_len]
-        if matches:
-            seconds_axis = matches[0]
+    candidates = []
+    for seconds_axis in range(array.ndim):
+        if annotation_len is not None and array.shape[seconds_axis] != annotation_len:
+            continue
+        for fs_axis in range(array.ndim):
+            if fs_axis == seconds_axis or array.shape[fs_axis] != fs:
+                continue
+            channel_axes = [
+                i for i in range(array.ndim) if i not in (seconds_axis, fs_axis)
+            ]
+            channel_axis = channel_axes[0]
+            candidates.append((array.shape[channel_axis], seconds_axis, fs_axis, channel_axis))
 
-    fs_axes = [i for i, size in enumerate(array.shape) if size == fs]
-    if not fs_axes:
+    if not candidates and annotation_len is None:
+        fs_axes = [i for i, size in enumerate(array.shape) if size == fs]
+        for fs_axis in fs_axes:
+            for seconds_axis in range(array.ndim):
+                if seconds_axis == fs_axis:
+                    continue
+                channel_axis = [
+                    i for i in range(array.ndim) if i not in (seconds_axis, fs_axis)
+                ][0]
+                candidates.append((array.shape[channel_axis], seconds_axis, fs_axis, channel_axis))
+
+    if not candidates:
         raise ValueError(
-            f"无法在数组 shape={array.shape} 中找到采样率维度 fs={fs}。"
+            f"无法识别 MPD-DF 信号轴: shape={array.shape}, "
+            f"fs={fs}, annotation_len={annotation_len}。"
         )
-    fs_axis = fs_axes[0]
 
-    if seconds_axis is None:
-        candidates = [i for i in range(array.ndim) if i != fs_axis]
-        seconds_axis = max(candidates, key=lambda i: array.shape[i])
-
-    channel_axes = [i for i in range(array.ndim) if i not in (seconds_axis, fs_axis)]
-    if len(channel_axes) != 1:
-        raise ValueError(f"无法识别通道维度: shape={array.shape}")
-    channel_axis = channel_axes[0]
+    _, seconds_axis, fs_axis, channel_axis = min(candidates, key=lambda item: item[0])
 
     ordered = np.transpose(array, (channel_axis, seconds_axis, fs_axis))
     channels, seconds, samples_per_second = ordered.shape
@@ -234,6 +244,10 @@ def make_window_labels(
         start = i * step_sec
         end = start + window_sec
         raw_window = labels[start:end]
+
+        known_labels = set(valid_labels) | set(discard_labels)
+        if any(label not in known_labels for label in raw_window):
+            continue
 
         if np.isin(raw_window, list(discard_labels)).any():
             continue

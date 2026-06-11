@@ -13,7 +13,7 @@ from mpddf_dataset import (
 )
 
 
-def _write_subject(root, subject_id="01", include_all=True):
+def _write_subject(root, subject_id="01", include_all=True, res_fs=32):
     subject_dir = Path(root) / subject_id
     subject_dir.mkdir(parents=True, exist_ok=True)
     seconds = 20
@@ -42,7 +42,7 @@ def _write_subject(root, subject_id="01", include_all=True):
     )
     res_payload = {"annotation": annotation}
     if include_all:
-        res_payload["thor_data"] = np.random.randn(seconds, 1, 32).astype(np.float32)
+        res_payload["thor_data"] = np.random.randn(seconds, 1, res_fs).astype(np.float32)
     savemat(subject_dir / f"MPDDF_preprocessed_{subject_id}_RES.mat", res_payload)
     return subject_dir
 
@@ -67,6 +67,20 @@ def test_load_mpddf_subject_missing_variable_raises(tmp_path):
         load_mpddf_subject(subject_dir)
 
 
+def test_load_mpddf_subject_annotation_mismatch_raises(tmp_path):
+    """四个模态 annotation 不一致时应报错，避免模态错配。"""
+    subject_dir = _write_subject(tmp_path, "01")
+    savemat(
+        subject_dir / "MPDDF_preprocessed_01_ECG.mat",
+        {
+            "ecg_data": np.random.randn(20, 1, 1024).astype(np.float32),
+            "annotation": np.array([1] * 20),
+        },
+    )
+    with pytest.raises(ValueError, match="annotation.*不一致"):
+        load_mpddf_subject(subject_dir)
+
+
 def test_mpddf_dataset_getitem(tmp_path):
     """Dataset 应返回 eeg, ecg, eog, res, label。"""
     subject = load_mpddf_subject(_write_subject(tmp_path, "01"))
@@ -78,6 +92,12 @@ def test_mpddf_dataset_getitem(tmp_path):
     assert tuple(eog.shape) == (2, 2560)
     assert tuple(res.shape) == (1, 320)
     assert label.item() in (0, 1)
+
+
+def test_res_high_sample_rate_is_resampled_to_config_rate(tmp_path):
+    """RES 若实际为 256Hz，应下采样到配置的 32Hz 以便批处理。"""
+    subject = load_mpddf_subject(_write_subject(tmp_path, "01", res_fs=256))
+    assert subject.res.shape[1:] == (1, 320)
 
 
 def test_split_subjects_has_no_overlap(tmp_path):
