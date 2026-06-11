@@ -117,6 +117,12 @@ def _print_first_batch(loader):
     print(f"  labels: {tuple(labels.shape)}")
 
 
+def _print_device_info(device):
+    print(f"device={device}")
+    if device.type == "cuda":
+        print(f"gpu={torch.cuda.get_device_name(0)}")
+
+
 def _evaluate_model(model, test_loader):
     y_true = []
     y_pred = []
@@ -187,6 +193,7 @@ def main():
         num_classes=NUM_CLASSES,
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _print_device_info(device)
 
     trainer = Trainer(
         model,
