@@ -60,6 +60,23 @@ class FakeSummaryWriter:
         self.closed = True
 
 
+class OneInputBinaryModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+    def forward(self, x):
+        score = x[:, 0] * self.scale
+        return torch.stack([-score, score], dim=1)
+
+
+def make_binary_metric_loader(batch_size=2):
+    x = torch.tensor([[1.0], [0.5], [-0.5], [-1.0]])
+    labels = torch.tensor([1, 1, 0, 0], dtype=torch.long)
+    ds = torch.utils.data.TensorDataset(x, labels)
+    return torch.utils.data.DataLoader(ds, batch_size=batch_size, shuffle=False)
+
+
 class TestTrainer:
     """训练器测试。"""
 
@@ -81,7 +98,7 @@ class TestTrainer:
         model = MultimodalFatigueNet()
         trainer = Trainer(model)
         loader = make_dataloader(64)
-        val_loss, val_acc = trainer.validate(loader)
+        val_loss, val_acc, _ = trainer.validate(loader)
         assert isinstance(val_loss, float)
         assert isinstance(val_acc, float)
         assert 0.0 <= val_acc <= 1.0
@@ -96,6 +113,22 @@ class TestTrainer:
         assert "train_losses" in history
         assert "val_losses" in history
         assert len(history["train_losses"]) > 0
+
+    def test_validate_returns_fatigue_metrics(self):
+        model = OneInputBinaryModel()
+        trainer = Trainer(model)
+        loader = make_binary_metric_loader()
+
+        val_loss, val_acc, metrics = trainer.validate(loader)
+
+        assert isinstance(val_loss, float)
+        assert val_acc == 1.0
+        assert metrics["fatigue_precision"] == 1.0
+        assert metrics["fatigue_recall"] == 1.0
+        assert metrics["fatigue_f1"] == 1.0
+        assert metrics["balanced_accuracy"] == 1.0
+        assert metrics["pr_auc"] == 1.0
+        assert metrics["roc_auc"] == 1.0
 
     def test_fit_writes_tensorboard_epoch_metrics(self, monkeypatch, tmp_path):
         FakeSummaryWriter.instances = []
@@ -121,6 +154,12 @@ class TestTrainer:
         assert tags.count("Loss/train") == 2
         assert tags.count("Loss/val") == 2
         assert tags.count("Accuracy/val") == 2
+        assert tags.count("Metrics/fatigue_precision") == 2
+        assert tags.count("Metrics/fatigue_recall") == 2
+        assert tags.count("Metrics/fatigue_f1") == 2
+        assert tags.count("Metrics/balanced_accuracy") == 2
+        assert tags.count("Metrics/pr_auc") == 2
+        assert tags.count("Metrics/roc_auc") == 2
         assert tags.count("LearningRate") == 2
         assert {step for _, _, step in writer.scalars} == {0, 1}
 
@@ -145,6 +184,25 @@ class TestTrainer:
             trainer.fit(train_loader, val_loader)
             ckpt_path = os.path.join(tmpdir, "best_model.pt")
             assert os.path.isfile(ckpt_path)
+
+    def test_fit_saves_best_f1_and_auc_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model = OneInputBinaryModel()
+            trainer = Trainer(
+                model,
+                max_epochs=1,
+                early_stop_patience=5,
+                checkpoint_dir=tmpdir,
+            )
+            loader = make_binary_metric_loader()
+
+            history = trainer.fit(loader, loader)
+
+            assert os.path.isfile(os.path.join(tmpdir, "best_model.pt"))
+            assert os.path.isfile(os.path.join(tmpdir, "best_val_f1_model.pt"))
+            assert os.path.isfile(os.path.join(tmpdir, "best_val_auc_model.pt"))
+            assert history["best_val_f1"] == 1.0
+            assert history["best_val_auc"] == 1.0
 
     def test_load_checkpoint(self):
         """应能从 checkpoint 恢复模型。"""

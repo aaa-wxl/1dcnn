@@ -227,6 +227,13 @@ def main():
     print(f"best_val_loss={history['best_val_loss']:.4f}")
     print(f"test_accuracy={metrics['accuracy']:.4f}")
     print(f"test_f1={metrics['f1_score']:.4f}")
+    if "fatigue_precision" in metrics:
+        print(f"test_fatigue_precision={metrics['fatigue_precision']:.4f}")
+        print(f"test_fatigue_recall={metrics['fatigue_recall']:.4f}")
+        print(f"test_fatigue_f1={metrics['fatigue_f1']:.4f}")
+        print(f"test_balanced_accuracy={metrics['balanced_accuracy']:.4f}")
+    if "pr_auc" in metrics and not np.isnan(metrics["pr_auc"]):
+        print(f"test_pr_auc={metrics['pr_auc']:.4f}")
     print(f"test_confusion_matrix={metrics['confusion_matrix']}")
     if "roc_auc" in metrics and not np.isnan(metrics["roc_auc"]):
         print(f"test_roc_auc={metrics['roc_auc']:.4f}")

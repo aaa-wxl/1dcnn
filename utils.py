@@ -7,9 +7,12 @@
 import numpy as np
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
+    balanced_accuracy_score,
     f1_score,
     confusion_matrix,
     classification_report,
+    precision_recall_fscore_support,
     roc_auc_score,
 )
 
@@ -146,8 +149,35 @@ def evaluate_predictions(y_true, y_pred, y_probs=None):
         "confusion_matrix": compute_confusion_matrix(y_true, y_pred).tolist(),
     }
 
+    if 0 in unique_classes and 1 in unique_classes:
+        precision, recall, fatigue_f1, _ = precision_recall_fscore_support(
+            y_true,
+            y_pred,
+            pos_label=1,
+            average="binary",
+            zero_division=0,
+        )
+        metrics.update(
+            {
+                "fatigue_precision": float(precision),
+                "fatigue_recall": float(recall),
+                "fatigue_f1": float(fatigue_f1),
+                "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+            }
+        )
+
     if y_probs is not None:
         y_probs = np.asarray(y_probs)
+        if y_probs.ndim == 2 and y_probs.shape[1] == 2:
+            fatigue_scores = y_probs[:, 1]
+        elif y_probs.ndim == 1:
+            fatigue_scores = y_probs
+        else:
+            fatigue_scores = None
+
+        if fatigue_scores is not None and len(np.unique(y_true)) == 2:
+            metrics["pr_auc"] = float(average_precision_score(y_true, fatigue_scores))
+
         try:
             metrics["roc_auc"] = compute_roc_auc(
                 y_true, y_probs, multi_class="ovr" if n_classes > 2 else "raise"

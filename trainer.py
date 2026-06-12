@@ -6,9 +6,17 @@
 
 import os
 import copy
+import math
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.optim.lr_scheduler import ReduceLROnPlateau
+from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
+    precision_recall_fscore_support,
+    roc_auc_score,
+)
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -86,12 +94,15 @@ class Trainer:
 
         # 训练状态
         self.best_val_loss = float("inf")
+        self.best_val_f1 = float("-inf")
+        self.best_val_auc = float("-inf")
         self.best_model_state = None
         self.epochs_without_improvement = 0
         self.current_epoch = 0
         self.train_losses = []
         self.val_losses = []
         self.val_accuracies = []
+        self.val_metrics = []
 
     def _create_tensorboard_writer(self, log_dir):
         if log_dir is None:
@@ -103,18 +114,60 @@ class Trainer:
             )
         return SummaryWriter(log_dir)
 
-    def _log_tensorboard_epoch(self, epoch, train_loss, val_loss, val_acc):
+    def _log_tensorboard_epoch(self, epoch, train_loss, val_loss, val_acc, metrics):
         if self.tensorboard_writer is None:
             return
         lr = self.optimizer.param_groups[0]["lr"]
         self.tensorboard_writer.add_scalar("Loss/train", train_loss, epoch)
         self.tensorboard_writer.add_scalar("Loss/val", val_loss, epoch)
         self.tensorboard_writer.add_scalar("Accuracy/val", val_acc, epoch)
+        for key in (
+            "fatigue_precision",
+            "fatigue_recall",
+            "fatigue_f1",
+            "balanced_accuracy",
+            "pr_auc",
+            "roc_auc",
+        ):
+            value = metrics.get(key)
+            if value is not None and not math.isnan(value):
+                self.tensorboard_writer.add_scalar(f"Metrics/{key}", value, epoch)
         self.tensorboard_writer.add_scalar("LearningRate", lr, epoch)
 
     def _close_tensorboard_writer(self):
         if self.tensorboard_writer is not None:
             self.tensorboard_writer.close()
+
+    def _compute_validation_metrics(self, y_true, y_pred, y_score):
+        if len(y_true) == 0:
+            return {
+                "fatigue_precision": 0.0,
+                "fatigue_recall": 0.0,
+                "fatigue_f1": 0.0,
+                "balanced_accuracy": 0.0,
+                "pr_auc": float("nan"),
+                "roc_auc": float("nan"),
+            }
+
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true,
+            y_pred,
+            labels=[1],
+            average="binary",
+            zero_division=0,
+        )
+        metrics = {
+            "fatigue_precision": float(precision),
+            "fatigue_recall": float(recall),
+            "fatigue_f1": float(f1),
+            "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+            "pr_auc": float("nan"),
+            "roc_auc": float("nan"),
+        }
+        if len(np.unique(y_true)) == 2:
+            metrics["pr_auc"] = float(average_precision_score(y_true, y_score))
+            metrics["roc_auc"] = float(roc_auc_score(y_true, y_score))
+        return metrics
 
     def train_epoch(self, train_loader):
         """执行一个训练轮次。
@@ -173,6 +226,9 @@ class Trainer:
         total_correct = 0
         total_samples = 0
         n_batches = 0
+        all_labels = []
+        all_preds = []
+        all_scores = []
 
         for batch in val_loader:
             inputs, labels = self._to_device(batch)
@@ -186,12 +242,22 @@ class Trainer:
             preds = logits.argmax(dim=1)
             total_correct += (preds == labels).sum().item()
             total_samples += labels.size(0)
+            scores = torch.softmax(logits, dim=1)[:, 1]
+            all_labels.extend(labels.detach().cpu().numpy().tolist())
+            all_preds.extend(preds.detach().cpu().numpy().tolist())
+            all_scores.extend(scores.detach().cpu().numpy().tolist())
 
         avg_loss = total_loss / max(n_batches, 1)
         accuracy = total_correct / max(total_samples, 1)
+        metrics = self._compute_validation_metrics(
+            np.asarray(all_labels),
+            np.asarray(all_preds),
+            np.asarray(all_scores),
+        )
         self.val_losses.append(avg_loss)
         self.val_accuracies.append(accuracy)
-        return avg_loss, accuracy
+        self.val_metrics.append(metrics)
+        return avg_loss, accuracy, metrics
 
     def fit(self, train_loader, val_loader):
         """完整训练流程。
@@ -220,7 +286,7 @@ class Trainer:
             train_loss = self.train_epoch(train_loader)
 
             # 验证
-            val_loss, val_acc = self.validate(val_loader)
+            val_loss, val_acc, val_metrics = self.validate(val_loader)
 
             # 学习率调度
             self.scheduler.step(val_loss)
@@ -230,9 +296,14 @@ class Trainer:
                 f"Train Loss: {train_loss:.4f} | "
                 f"Val Loss: {val_loss:.4f} | "
                 f"Val Acc: {val_acc:.4f} | "
+                f"Val F1: {val_metrics['fatigue_f1']:.4f} | "
+                f"Val Bal Acc: {val_metrics['balanced_accuracy']:.4f} | "
+                f"Val PR-AUC: {val_metrics['pr_auc']:.4f} | "
                 f"LR: {self.optimizer.param_groups[0]['lr']:.2e}"
             )
-            self._log_tensorboard_epoch(epoch, train_loss, val_loss, val_acc)
+            self._log_tensorboard_epoch(
+                epoch, train_loss, val_loss, val_acc, val_metrics
+            )
 
             # ---- 早停与 checkpoint ----
             if val_loss < self.best_val_loss:
@@ -242,6 +313,26 @@ class Trainer:
                 self._save_checkpoint(epoch)
             else:
                 self.epochs_without_improvement += 1
+
+            val_f1 = val_metrics["fatigue_f1"]
+            if val_f1 > self.best_val_f1:
+                self.best_val_f1 = val_f1
+                self._save_checkpoint(
+                    epoch,
+                    filename="best_val_f1_model.pt",
+                    model_state=copy.deepcopy(self.model.state_dict()),
+                    extra={"best_val_f1": self.best_val_f1},
+                )
+
+            val_auc = val_metrics["pr_auc"]
+            if not math.isnan(val_auc) and val_auc > self.best_val_auc:
+                self.best_val_auc = val_auc
+                self._save_checkpoint(
+                    epoch,
+                    filename="best_val_auc_model.pt",
+                    model_state=copy.deepcopy(self.model.state_dict()),
+                    extra={"best_val_auc": self.best_val_auc},
+                )
 
             if self.epochs_without_improvement >= self.early_stop_patience:
                 print(
@@ -259,22 +350,34 @@ class Trainer:
             "train_losses": self.train_losses,
             "val_losses": self.val_losses,
             "val_accuracies": self.val_accuracies,
+            "val_metrics": self.val_metrics,
             "best_val_loss": self.best_val_loss,
+            "best_val_f1": self.best_val_f1,
+            "best_val_auc": self.best_val_auc,
             "stopped_early": self.epochs_without_improvement >= self.early_stop_patience,
         }
 
-    def _save_checkpoint(self, epoch):
+    def _save_checkpoint(
+        self,
+        epoch,
+        filename="best_model.pt",
+        model_state=None,
+        extra=None,
+    ):
         """保存模型 checkpoint。
 
         包含 model_state_dict、optimizer_state_dict、epoch、best_val_loss。
         """
-        path = os.path.join(self.checkpoint_dir, "best_model.pt")
+        path = os.path.join(self.checkpoint_dir, filename)
+        state = self.best_model_state if model_state is None else model_state
         checkpoint = {
             "epoch": epoch + 1,
-            "model_state_dict": self.best_model_state,
+            "model_state_dict": state,
             "optimizer_state_dict": self.optimizer.state_dict(),
             "best_val_loss": self.best_val_loss,
         }
+        if extra:
+            checkpoint.update(extra)
         torch.save(checkpoint, path)
 
     def load_checkpoint(self, path):
@@ -297,6 +400,8 @@ class Trainer:
         self.model.load_state_dict(checkpoint["model_state_dict"])
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         self.best_val_loss = checkpoint.get("best_val_loss", float("inf"))
+        self.best_val_f1 = checkpoint.get("best_val_f1", self.best_val_f1)
+        self.best_val_auc = checkpoint.get("best_val_auc", self.best_val_auc)
         self.current_epoch = checkpoint.get("epoch", 0)
         return checkpoint
 
