@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from config import BATCH_SIZE, CHECKPOINT_DIR, MAX_EPOCHS, NUM_CLASSES
+from config import BATCH_SIZE, CHECKPOINT_DIR, LOG_DIR, MAX_EPOCHS, NUM_CLASSES
 from inference import predict_modalities
 from model import MPDDFFatigueNet
 from mpddf_dataset import (
@@ -38,6 +38,12 @@ def _parse_args():
     parser.add_argument("--epochs", type=int, default=MAX_EPOCHS)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--checkpoint-dir", type=str, default=CHECKPOINT_DIR)
+    parser.add_argument(
+        "--log-dir",
+        type=str,
+        default=LOG_DIR,
+        help="TensorBoard root log directory",
+    )
     parser.add_argument(
         "--max-subjects",
         type=int,
@@ -123,6 +129,10 @@ def _print_device_info(device):
         print(f"gpu={torch.cuda.get_device_name(0)}")
 
 
+def _make_tensorboard_log_dir(base_log_dir, seed, batch_size, epochs):
+    return Path(base_log_dir) / f"mpddf_seed{seed}_bs{batch_size}_ep{epochs}"
+
+
 def _evaluate_model(model, test_loader):
     y_true = []
     y_pred = []
@@ -194,12 +204,21 @@ def main():
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _print_device_info(device)
+    tensorboard_log_dir = _make_tensorboard_log_dir(
+        args.log_dir,
+        seed=args.seed,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+    )
+    print(f"tensorboard_log_dir={tensorboard_log_dir}")
+    print(f"TensorBoard command: tensorboard --logdir {Path(args.log_dir)}")
 
     trainer = Trainer(
         model,
         device=device,
         max_epochs=args.epochs,
         checkpoint_dir=args.checkpoint_dir,
+        tensorboard_log_dir=str(tensorboard_log_dir),
     )
     history = trainer.fit(train_loader, val_loader)
     metrics = _evaluate_model(trainer.model, test_loader)

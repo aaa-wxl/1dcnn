@@ -11,3 +11,14 @@ def test_print_device_info_includes_cuda_gpu_name(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "device=cuda" in output
     assert "gpu=Test GPU" in output
+
+
+def test_make_tensorboard_log_dir_uses_run_settings(tmp_path):
+    log_dir = train_mpddf._make_tensorboard_log_dir(
+        tmp_path,
+        seed=42,
+        batch_size=8,
+        epochs=10,
+    )
+
+    assert log_dir == tmp_path / "mpddf_seed42_bs8_ep10"

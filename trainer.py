@@ -10,6 +10,11 @@ import torch
 import torch.nn as nn
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:
+    SummaryWriter = None
+
 from config import (
     MAX_EPOCHS,
     EARLY_STOP_PATIENCE,
@@ -50,6 +55,7 @@ class Trainer:
         max_epochs=MAX_EPOCHS,
         early_stop_patience=EARLY_STOP_PATIENCE,
         checkpoint_dir=CHECKPOINT_DIR,
+        tensorboard_log_dir=None,
     ):
         self.model = model
         self.device = device or torch.device(
@@ -73,6 +79,10 @@ class Trainer:
         self.max_epochs = max_epochs
         self.early_stop_patience = early_stop_patience
         self.checkpoint_dir = checkpoint_dir
+        self.tensorboard_log_dir = tensorboard_log_dir
+        self.tensorboard_writer = self._create_tensorboard_writer(
+            tensorboard_log_dir
+        )
 
         # 训练状态
         self.best_val_loss = float("inf")
@@ -82,6 +92,29 @@ class Trainer:
         self.train_losses = []
         self.val_losses = []
         self.val_accuracies = []
+
+    def _create_tensorboard_writer(self, log_dir):
+        if log_dir is None:
+            return None
+        if SummaryWriter is None:
+            raise ImportError(
+                "TensorBoard is not installed. 请运行: "
+                "& D:\\Python39\\python.exe -m pip install tensorboard"
+            )
+        return SummaryWriter(log_dir)
+
+    def _log_tensorboard_epoch(self, epoch, train_loss, val_loss, val_acc):
+        if self.tensorboard_writer is None:
+            return
+        lr = self.optimizer.param_groups[0]["lr"]
+        self.tensorboard_writer.add_scalar("Loss/train", train_loss, epoch)
+        self.tensorboard_writer.add_scalar("Loss/val", val_loss, epoch)
+        self.tensorboard_writer.add_scalar("Accuracy/val", val_acc, epoch)
+        self.tensorboard_writer.add_scalar("LearningRate", lr, epoch)
+
+    def _close_tensorboard_writer(self):
+        if self.tensorboard_writer is not None:
+            self.tensorboard_writer.close()
 
     def train_epoch(self, train_loader):
         """执行一个训练轮次。
@@ -199,6 +232,7 @@ class Trainer:
                 f"Val Acc: {val_acc:.4f} | "
                 f"LR: {self.optimizer.param_groups[0]['lr']:.2e}"
             )
+            self._log_tensorboard_epoch(epoch, train_loss, val_loss, val_acc)
 
             # ---- 早停与 checkpoint ----
             if val_loss < self.best_val_loss:
@@ -218,6 +252,8 @@ class Trainer:
         # 恢复最佳权重
         if self.best_model_state is not None:
             self.model.load_state_dict(self.best_model_state)
+
+        self._close_tensorboard_writer()
 
         return {
             "train_losses": self.train_losses,

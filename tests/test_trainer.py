@@ -4,8 +4,10 @@ import os
 import tempfile
 
 import numpy as np
+import pytest
 import torch
 
+import trainer as trainer_module
 from model import MultimodalFatigueNet, MPDDFFatigueNet
 from trainer import Trainer
 from config import (
@@ -40,6 +42,22 @@ class SyntheticDataset(torch.utils.data.Dataset):
 def make_dataloader(n_samples, batch_size=BATCH_SIZE, num_classes=NUM_CLASSES):
     ds = SyntheticDataset(n_samples, num_classes=num_classes)
     return torch.utils.data.DataLoader(ds, batch_size=batch_size, shuffle=True)
+
+
+class FakeSummaryWriter:
+    instances = []
+
+    def __init__(self, log_dir):
+        self.log_dir = log_dir
+        self.scalars = []
+        self.closed = False
+        self.__class__.instances.append(self)
+
+    def add_scalar(self, tag, scalar_value, global_step):
+        self.scalars.append((tag, float(scalar_value), int(global_step)))
+
+    def close(self):
+        self.closed = True
 
 
 class TestTrainer:
@@ -78,6 +96,42 @@ class TestTrainer:
         assert "train_losses" in history
         assert "val_losses" in history
         assert len(history["train_losses"]) > 0
+
+    def test_fit_writes_tensorboard_epoch_metrics(self, monkeypatch, tmp_path):
+        FakeSummaryWriter.instances = []
+        monkeypatch.setattr(trainer_module, "SummaryWriter", FakeSummaryWriter)
+
+        model = MultimodalFatigueNet()
+        log_dir = tmp_path / "tb"
+        trainer = Trainer(
+            model,
+            max_epochs=2,
+            early_stop_patience=5,
+            tensorboard_log_dir=str(log_dir),
+        )
+        loader = make_dataloader(8, batch_size=4)
+
+        trainer.fit(loader, loader)
+
+        assert len(FakeSummaryWriter.instances) == 1
+        writer = FakeSummaryWriter.instances[0]
+        assert writer.log_dir == str(log_dir)
+        assert writer.closed
+        tags = [tag for tag, _, _ in writer.scalars]
+        assert tags.count("Loss/train") == 2
+        assert tags.count("Loss/val") == 2
+        assert tags.count("Accuracy/val") == 2
+        assert tags.count("LearningRate") == 2
+        assert {step for _, _, step in writer.scalars} == {0, 1}
+
+    def test_tensorboard_missing_dependency_message(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(trainer_module, "SummaryWriter", None)
+
+        with pytest.raises(ImportError, match="pip install tensorboard"):
+            Trainer(
+                MultimodalFatigueNet(),
+                tensorboard_log_dir=str(tmp_path / "tb"),
+            )
 
     def test_checkpoint_saved(self):
         """应保存 checkpoint 文件。"""
