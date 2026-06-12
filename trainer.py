@@ -195,7 +195,10 @@ class Trainer:
 
             # 反向传播
             self.optimizer.zero_grad()
+            #计算梯度 参数应该往哪个方向改，才能让 loss 变小
             loss.backward()
+            #更新参数 根据计算的梯度调整参数值，使 loss 变小
+            #参数 = 参数 - 学习率 * 梯度
             self.optimizer.step()
 
             total_loss += loss.item()
