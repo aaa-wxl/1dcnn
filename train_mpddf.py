@@ -7,6 +7,7 @@ MPD-DF 真实数据训练入口。
 """
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -129,8 +130,13 @@ def _print_device_info(device):
         print(f"gpu={torch.cuda.get_device_name(0)}")
 
 
-def _make_tensorboard_log_dir(base_log_dir, seed, batch_size, epochs):
-    return Path(base_log_dir) / f"mpddf_seed{seed}_bs{batch_size}_ep{epochs}"
+def _make_tensorboard_log_dir(
+    base_log_dir, seed, batch_size, epochs, run_started_at=None
+):
+    run_started_at = run_started_at or datetime.now()
+    timestamp = run_started_at.strftime("%Y%m%d_%H%M%S")
+    run_group = f"mpddf_seed{seed}_bs{batch_size}_ep{epochs}"
+    return Path(base_log_dir) / run_group / timestamp
 
 
 def _evaluate_model(model, test_loader):
@@ -211,7 +217,7 @@ def main():
         epochs=args.epochs,
     )
     print(f"tensorboard_log_dir={tensorboard_log_dir}")
-    print(f"TensorBoard command: tensorboard --logdir {Path(args.log_dir)}")
+    print(f"TensorBoard command: D:\\Python39\\python.exe -m tensorboard.main --logdir {Path(args.log_dir)}")
 
     trainer = Trainer(
         model,

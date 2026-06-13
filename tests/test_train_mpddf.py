@@ -1,4 +1,5 @@
 import torch
+from datetime import datetime
 
 import train_mpddf
 
@@ -19,6 +20,7 @@ def test_make_tensorboard_log_dir_uses_run_settings(tmp_path):
         seed=42,
         batch_size=8,
         epochs=10,
+        run_started_at=datetime(2026, 6, 13, 11, 55, 39),
     )
 
-    assert log_dir == tmp_path / "mpddf_seed42_bs8_ep10"
+    assert log_dir == tmp_path / "mpddf_seed42_bs8_ep10" / "20260613_115539"
