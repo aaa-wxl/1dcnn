@@ -97,6 +97,10 @@ MPDDF_SAMPLE_RATES = {
     "res": 32,
 }
 
+MPDDF_EEG_BANDPASS_LOW = 0.3
+MPDDF_EEG_BANDPASS_HIGH = 35.0
+MPDDF_EEG_NOTCH_FREQ = 50.0
+
 MPDDF_VARIABLES = {
     "eeg": "eeg_data",
     "ecg": "ecg_data",

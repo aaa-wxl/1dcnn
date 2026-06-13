@@ -22,14 +22,19 @@ from scipy.signal import resample_poly
 
 from config import (
     BATCH_SIZE,
+    MPDDF_EEG_BANDPASS_HIGH,
+    MPDDF_EEG_BANDPASS_LOW,
+    MPDDF_EEG_NOTCH_FREQ,
     MPDDF_SAMPLE_RATES,
     MPDDF_STEP_SEC,
     MPDDF_VARIABLES,
     MPDDF_WINDOW_SEC,
 )
 from preprocessing import (
+    bandpass_filter,
     canonicalize_signal_array,
     make_window_labels,
+    notch_filter,
     segment_windows,
     zscore_normalize,
 )
@@ -177,12 +182,26 @@ def _resample_if_needed(signal, source_fs, target_fs):
     )
 
 
-def _prepare_windows(signal, fs, annotation_len, window_sec, step_sec):
+def _filter_continuous_signal(signal, modality, fs):
+    if modality != "eeg":
+        return signal
+    filtered = notch_filter(signal, freq=MPDDF_EEG_NOTCH_FREQ, fs=fs)
+    filtered = bandpass_filter(
+        filtered,
+        lowcut=MPDDF_EEG_BANDPASS_LOW,
+        highcut=MPDDF_EEG_BANDPASS_HIGH,
+        fs=fs,
+    )
+    return filtered.astype(np.float32, copy=False)
+
+
+def _prepare_windows(signal, modality, fs, annotation_len, window_sec, step_sec):
     inferred_fs = _infer_sample_rate(signal, annotation_len, fs)
     canonical = canonicalize_signal_array(signal, fs=inferred_fs, annotation_len=annotation_len)
     available_seconds = canonical.shape[-1] // inferred_fs
     usable = canonical[:, : available_seconds * inferred_fs]
-    resampled = _resample_if_needed(usable, source_fs=inferred_fs, target_fs=fs)
+    filtered = _filter_continuous_signal(usable, modality=modality, fs=inferred_fs)
+    resampled = _resample_if_needed(filtered, source_fs=inferred_fs, target_fs=fs)
     windows = segment_windows(
         resampled,
         window_sec=window_sec,
@@ -246,6 +265,7 @@ def load_mpddf_subject(
     for modality, raw_signal in raw_by_modality.items():
         windows, seconds = _prepare_windows(
             raw_signal,
+            modality=modality,
             fs=MPDDF_SAMPLE_RATES[modality],
             annotation_len=len(annotation),
             window_sec=window_sec,

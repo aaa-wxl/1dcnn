@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+import mpddf_dataset as mpddf_dataset_module
 from mpddf_dataset import (
     MPDDFDataset,
     load_mpddf_subject,
@@ -58,6 +59,39 @@ def test_load_mpddf_subject_returns_expected_shapes(tmp_path):
     assert subject.eog.shape[1:] == (2, 2560)
     assert subject.res.shape[1:] == (1, 320)
     assert subject.labels.tolist() == [0, 1, 1]
+
+
+def test_load_mpddf_subject_filters_eeg_as_continuous_signal(tmp_path, monkeypatch):
+    """EEG filtering should run after stitching 1-second epochs into one signal."""
+    subject_dir = _write_subject(tmp_path, "01")
+    calls = []
+
+    def fake_notch_filter(data, freq, fs):
+        calls.append(("notch", data.shape, freq, fs))
+        return data
+
+    def fake_bandpass_filter(data, lowcut, highcut, fs):
+        calls.append(("bandpass", data.shape, lowcut, highcut, fs))
+        return data
+
+    monkeypatch.setattr(mpddf_dataset_module, "notch_filter", fake_notch_filter)
+    monkeypatch.setattr(mpddf_dataset_module, "bandpass_filter", fake_bandpass_filter)
+
+    subject = load_mpddf_subject(subject_dir)
+
+    assert subject.eeg.shape[1:] == (32, 5000)
+    assert calls == [
+        ("notch", (32, 20 * 500), 50.0, 500),
+        ("bandpass", (32, 20 * 500), 0.3, 35.0, 500),
+    ]
+
+
+def test_load_mpddf_subject_normalizes_eeg_windows(tmp_path):
+    """Each EEG window should keep per-channel z-score normalization."""
+    subject = load_mpddf_subject(_write_subject(tmp_path, "01"))
+
+    assert np.allclose(subject.eeg.mean(axis=-1), 0.0, atol=1e-5)
+    assert np.allclose(subject.eeg.std(axis=-1), 1.0, atol=1e-5)
 
 
 def test_load_mpddf_subject_missing_variable_raises(tmp_path):
