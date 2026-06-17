@@ -62,6 +62,13 @@ def _parse_args():
         action="store_true",
         help="Load data, split subjects and print shapes without training",
     )
+    parser.add_argument(
+        "--threshold-metric",
+        type=str,
+        default="fatigue_f1",
+        choices=["fatigue_f1", "balanced_accuracy", "pr_auc", "roc_auc"],
+        help="Validation metric used to choose the fatigue decision threshold",
+    )
     return parser.parse_args()
 
 
@@ -98,6 +105,16 @@ def _print_split_summary(name, subjects):
         f"awake={distribution[0]}, fatigue={distribution[1]}, discarded={discarded}"
     )
     print(f"  subject_ids={_subject_ids(subjects)}")
+
+
+def _compute_class_weights(subjects, num_classes=NUM_CLASSES):
+    labels = np.concatenate([subject.labels for subject in subjects])
+    counts = np.bincount(labels, minlength=num_classes)[:num_classes]
+    total = int(np.sum(counts))
+    weights = np.ones(num_classes, dtype=np.float32)
+    nonzero = counts > 0
+    weights[nonzero] = total / (num_classes * counts[nonzero])
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 def _make_loaders(train_subjects, val_subjects, test_subjects, batch_size):
@@ -139,23 +156,62 @@ def _make_tensorboard_log_dir(
     return Path(base_log_dir) / run_group / timestamp
 
 
-def _evaluate_model(model, test_loader):
+def _collect_probabilities(model, loader):
     y_true = []
-    y_pred = []
     y_probs = []
 
-    for batch in test_loader:
-        eeg, ecg, eog, res, labels = batch
-        probs = predict_modalities(model, eeg, ecg, eog, res).cpu().numpy()
+    for batch in loader:
+        *inputs, labels = batch
+        probs = predict_modalities(model, *inputs).cpu().numpy()
         y_true.extend(labels.numpy().tolist())
-        y_pred.extend(np.argmax(probs, axis=1).tolist())
         y_probs.extend(probs[:, 1].tolist())
 
-    return evaluate_predictions(
-        np.asarray(y_true),
-        np.asarray(y_pred),
-        np.asarray(y_probs),
+    return np.asarray(y_true), np.asarray(y_probs)
+
+
+def _predictions_from_threshold(y_probs, threshold):
+    return (np.asarray(y_probs) >= threshold).astype(np.int64)
+
+
+def _search_best_threshold(
+    y_true,
+    y_probs,
+    thresholds=None,
+    metric_name="fatigue_f1",
+):
+    thresholds = (
+        np.asarray(thresholds, dtype=float)
+        if thresholds is not None
+        else np.round(np.arange(0.10, 0.91, 0.01), 2)
     )
+    best_threshold = 0.5
+    best_metrics = None
+    best_value = float("-inf")
+
+    for threshold in thresholds:
+        y_pred = _predictions_from_threshold(y_probs, float(threshold))
+        metrics = evaluate_predictions(y_true, y_pred, y_probs)
+        value = metrics.get(metric_name, float("-inf"))
+        if np.isnan(value):
+            continue
+        if value > best_value:
+            best_value = value
+            best_threshold = float(threshold)
+            best_metrics = metrics
+
+    if best_metrics is None:
+        best_metrics = _evaluate_probabilities(y_true, y_probs, threshold=0.5)
+    return best_threshold, best_metrics
+
+
+def _evaluate_probabilities(y_true, y_probs, threshold):
+    y_pred = _predictions_from_threshold(y_probs, threshold)
+    return evaluate_predictions(y_true, y_pred, y_probs)
+
+
+def _evaluate_model(model, test_loader, threshold=0.5):
+    y_true, y_probs = _collect_probabilities(model, test_loader)
+    return _evaluate_probabilities(y_true, y_probs, threshold=threshold)
 
 
 def main():
@@ -216,6 +272,8 @@ def main():
         batch_size=args.batch_size,
         epochs=args.epochs,
     )
+    class_weights = _compute_class_weights(train_subjects)
+    print(f"class_weights={class_weights.tolist()}")
     print(f"tensorboard_log_dir={tensorboard_log_dir}")
     print(f"TensorBoard command: D:\\Python39\\python.exe -m tensorboard.main --logdir {Path(args.log_dir)}")
 
@@ -225,12 +283,36 @@ def main():
         max_epochs=args.epochs,
         checkpoint_dir=args.checkpoint_dir,
         tensorboard_log_dir=str(tensorboard_log_dir),
+        class_weights=class_weights,
     )
     history = trainer.fit(train_loader, val_loader)
-    metrics = _evaluate_model(trainer.model, test_loader)
+
+    val_y_true, val_y_probs = _collect_probabilities(trainer.model, val_loader)
+    best_threshold, best_threshold_metrics = _search_best_threshold(
+        val_y_true,
+        val_y_probs,
+        metric_name=args.threshold_metric,
+    )
+    print(f"threshold_metric={args.threshold_metric}")
+    print(f"best_threshold={best_threshold:.2f}")
+    print(
+        "best_threshold_val_metrics="
+        f"fatigue_precision={best_threshold_metrics['fatigue_precision']:.4f}, "
+        f"fatigue_recall={best_threshold_metrics['fatigue_recall']:.4f}, "
+        f"fatigue_f1={best_threshold_metrics['fatigue_f1']:.4f}, "
+        f"balanced_accuracy={best_threshold_metrics['balanced_accuracy']:.4f}, "
+        f"pr_auc={best_threshold_metrics['pr_auc']:.4f}, "
+        f"roc_auc={best_threshold_metrics['roc_auc']:.4f}"
+    )
+    metrics = _evaluate_model(
+        trainer.model,
+        test_loader,
+        threshold=best_threshold,
+    )
 
     print("Training complete")
     print(f"best_val_loss={history['best_val_loss']:.4f}")
+    print(f"test_threshold={best_threshold:.2f}")
     print(f"test_accuracy={metrics['accuracy']:.4f}")
     print(f"test_f1={metrics['f1_score']:.4f}")
     if "fatigue_precision" in metrics:

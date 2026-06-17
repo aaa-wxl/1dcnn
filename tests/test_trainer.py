@@ -130,6 +130,16 @@ class TestTrainer:
         assert metrics["pr_auc"] == 1.0
         assert metrics["roc_auc"] == 1.0
 
+    def test_trainer_uses_class_weights(self):
+        weights = torch.tensor([0.5, 2.0])
+        trainer = Trainer(
+            OneInputBinaryModel(),
+            device=torch.device("cpu"),
+            class_weights=weights,
+        )
+
+        assert torch.allclose(trainer.criterion.weight.cpu(), weights)
+
     def test_fit_writes_tensorboard_epoch_metrics(self, monkeypatch, tmp_path):
         FakeSummaryWriter.instances = []
         monkeypatch.setattr(trainer_module, "SummaryWriter", FakeSummaryWriter)

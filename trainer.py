@@ -64,6 +64,7 @@ class Trainer:
         early_stop_patience=EARLY_STOP_PATIENCE,
         checkpoint_dir=CHECKPOINT_DIR,
         tensorboard_log_dir=None,
+        class_weights=None,
     ):
         self.model = model
         self.device = device or torch.device(
@@ -71,7 +72,8 @@ class Trainer:
         )
         self.model.to(self.device)
 
-        self.criterion = nn.CrossEntropyLoss()
+        self.class_weights = self._prepare_class_weights(class_weights)
+        self.criterion = nn.CrossEntropyLoss(weight=self.class_weights)
         self.optimizer = torch.optim.Adam(
             self.model.parameters(),
             lr=learning_rate,
@@ -103,6 +105,15 @@ class Trainer:
         self.val_losses = []
         self.val_accuracies = []
         self.val_metrics = []
+
+    def _prepare_class_weights(self, class_weights):
+        if class_weights is None:
+            return None
+        return torch.as_tensor(
+            class_weights,
+            dtype=torch.float32,
+            device=self.device,
+        )
 
     def _create_tensorboard_writer(self, log_dir):
         if log_dir is None:
